@@ -110,6 +110,12 @@ function Test-SdkPresent([string]$Major, [string]$Bin) {
 }
 
 $dotnetBin = Get-DotnetBin
+if ($dotnetBin -and $dotnetBin -ne (Join-Path -Path $InstallDir -ChildPath "dotnet.exe")) {
+  $principal = New-Object -TypeName Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+  if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Warning -Message "running elevated and using PATH-resolved dotnet ($dotnetBin); a planted dotnet earlier in PATH would execute as administrator. Install into $InstallDir or fix PATH first."
+  }
+}
 $missing = @()
 foreach ($ch in $wanted) {
   $major = ($ch -split '\.')[0]
@@ -148,6 +154,20 @@ try {
   $installer = Join-Path -Path $tmp -ChildPath "dotnet-install.ps1"
   Write-InstallerMessage -Message "downloading $InstallerUrl ..."
   Invoke-WebRequest -Uri $InstallerUrl -OutFile $installer -UseBasicParsing
+
+  # The bootstrap script is executed below, so pin it when the operator
+  # has configured a hash. The URL is Microsoft's rolling one, so an
+  # unset pin warns loudly (with the fingerprint) instead of failing
+  # every install on rotation; set DOTNET_INSTALL_SCRIPT_SHA256 to enforce.
+  $actualSha = (Get-FileHash -Algorithm SHA256 -Path $installer).Hash
+  if (-not [string]::IsNullOrWhiteSpace($env:DOTNET_INSTALL_SCRIPT_SHA256)) {
+    if ($actualSha -ne $env:DOTNET_INSTALL_SCRIPT_SHA256) {
+      throw "downloaded installer SHA-256 mismatch (expected $env:DOTNET_INSTALL_SCRIPT_SHA256, got $actualSha); refusing to execute."
+    }
+    Write-InstallerMessage -Message "installer SHA-256 verified."
+  } else {
+    Write-Warning -Message "DOTNET_INSTALL_SCRIPT_SHA256 is unset; executing the downloaded Microsoft installer unverified (TLS only). Fingerprint: $actualSha"
+  }
   New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
   foreach ($ch in $missing) {
     Write-InstallerMessage -Message "installing .NET SDK channel $ch into $InstallDir ..."
