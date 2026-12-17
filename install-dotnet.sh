@@ -18,6 +18,11 @@
 # Env:
 #   DOTNET_INSTALL_DIR       same as --install-dir.
 #   DOTNET_VERSIONS_FILE     path to dotnet-versions.env (default: next to this script).
+#   DOTNET_INSTALL_SCRIPT_SHA256
+#                            expected SHA-256 of the downloaded Microsoft
+#                            bootstrapper; when set, a mismatch aborts before
+#                            execution. When unset, the fingerprint is printed
+#                            and the download runs unverified (TLS only).
 #
 # Routine use (weekly cron): /path/to/install-dotnet.sh --yes >> ~/.cache/all-in-one-dotnet-install.log 2>&1
 set -euo pipefail
@@ -49,10 +54,30 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -f "$VERSIONS_FILE" ]] || { echo "versions file not found: $VERSIONS_FILE" >&2; exit 1; }
-# shellcheck disable=SC1090
-source "$VERSIONS_FILE"
-channels="${only_channel:-${DOTNET_CHANNELS:?DOTNET_CHANNELS empty in $VERSIONS_FILE}}"
-quality="${DOTNET_QUALITY:-GA}"
+# Parse (never source) the versions file: it is data, and sourcing it would
+# execute anything in it even for --check/--dry-run. Accepts KEY=v, KEY="v",
+# KEY='v', # comments and a trailing " # comment" - the same subset the
+# PowerShell installer parses, so both read the file identically.
+_parsed_channels=""
+_parsed_quality=""
+while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+  line="${raw_line#"${raw_line%%[![:space:]]*}"}"
+  [[ -z "$line" || "$line" == \#* ]] && continue
+  [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$ ]] || continue
+  key="${BASH_REMATCH[1]}"
+  val="${BASH_REMATCH[2]}"
+  val="${val%% \#*}"
+  val="${val#"${val%%[![:space:]]*}"}"
+  val="${val%"${val##*[![:space:]]}"}"
+  if [[ "$val" == \"*\" && ${#val} -ge 2 ]]; then val="${val:1:-1}";
+  elif [[ "$val" == \'*\' && ${#val} -ge 2 ]]; then val="${val:1:-1}"; fi
+  case "$key" in
+    DOTNET_CHANNELS) _parsed_channels="$val" ;;
+    DOTNET_QUALITY) _parsed_quality="$val" ;;
+  esac
+done < "$VERSIONS_FILE"
+channels="${only_channel:-${_parsed_channels:?DOTNET_CHANNELS empty in $VERSIONS_FILE}}"
+quality="${_parsed_quality:-${DOTNET_QUALITY:-GA}}"
 
 vlog() { if [[ "$verbose" == "1" ]]; then echo "dotnet-installer: $*"; fi; }
 say() { echo "dotnet-installer: $*"; }
@@ -62,6 +87,9 @@ if [[ -x "$install_dir/dotnet" ]]; then
   dotnet_bin="$install_dir/dotnet"
 elif command -v dotnet >/dev/null 2>&1; then
   dotnet_bin="$(command -v dotnet)"
+  if [[ "$(id -u)" == "0" ]]; then
+    echo "warning: running as root and using PATH-resolved dotnet ($dotnet_bin); a planted dotnet earlier in PATH would execute as root. Install into $install_dir or fix PATH first." >&2
+  fi
 fi
 
 sdk_present() {
@@ -122,6 +150,28 @@ import sys, urllib.request
 url, out = sys.argv[1:]
 urllib.request.urlretrieve(url, out)
 PY
+fi
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v python3 >/dev/null 2>&1; then python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"
+  fi
+}
+
+# The bootstrap script is executed next, so pin it when the operator has
+# configured a hash. The URL is Microsoft's rolling one, so an unset pin
+# warns loudly (with the fingerprint) instead of failing every install on
+# rotation; set DOTNET_INSTALL_SCRIPT_SHA256 to enforce.
+actual_sha="$(sha256_of "$tmp/dotnet-install.sh")"
+if [[ -n "${DOTNET_INSTALL_SCRIPT_SHA256:-}" ]]; then
+  if [[ "${actual_sha,,}" != "${DOTNET_INSTALL_SCRIPT_SHA256,,}" ]]; then
+    echo "error: downloaded installer SHA-256 mismatch (expected ${DOTNET_INSTALL_SCRIPT_SHA256}, got ${actual_sha:-unknown}); refusing to execute." >&2
+    exit 1
+  fi
+  say "installer SHA-256 verified."
+else
+  echo "warning: DOTNET_INSTALL_SCRIPT_SHA256 is unset; executing the downloaded Microsoft installer unverified (TLS only). Fingerprint: ${actual_sha:-unavailable}" >&2
 fi
 chmod +x "$tmp/dotnet-install.sh"
 
